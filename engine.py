@@ -1,4 +1,4 @@
-"""Speak it, bury it in noise, listen back, rewrite, repeat."""
+"""Say it, pass it through hearing loss, listen back, reword it, repeat."""
 import base64
 import json
 import re
@@ -19,13 +19,8 @@ LANGUAGES = {
     "Marathi": ("mr-IN", "transcribe", "simple Marathi in Devanagari"),
     "English": ("en-IN", "transcribe", "simple Indian English"),
 }
-# place -> how loud the voice is compared with the crowd, in dB, for each test
-PLACES = {
-    "Classroom corridor": (5, 0, -5),
-    "Packed college hall": (0, -5, -10),
-    "Railway platform": (-3, -8, -13),
-}
-LEVELS = ("Busy", "Loud", "Very loud")
+LEVELS = tuple(sound.LOSS)
+NORMAL_PACE, SLOW_PACE = 1.0, 0.85
 
 
 def ask(client, system, payload):
@@ -47,13 +42,13 @@ def ask(client, system, payload):
 
 
 def find_details(client, text):
-    """The facts a listener must catch: room, time, number, action."""
+    """The facts the listener must catch: day, time, place, number, action."""
     out = ask(client, "TASK: DETAILS. List the 2 to 5 facts a listener must catch in this "
-              "announcement (place, time, number, item, action). Copy each one as a short phrase "
-              'from the text. Format: {"details": ["..."]}', {"announcement": text})
+              "family message (day, time, place, number, item, action). Copy each one as a short phrase "
+              'from the text. Format: {"details": ["..."]}', {"message": text})
     details = [str(d).strip() for d in out.get("details", []) if str(d).strip()][:5]
     if not details:
-        raise ValueError("I could not find any key details. Add a place, time or number.")
+        raise ValueError("I could not find any key details. Add a day, time or place.")
     return details
 
 
@@ -74,63 +69,64 @@ def grade(client, details, transcripts):
 
 def rewrite(client, text, details, attempt, style):
     lost = [
-        {"detail": d, "crowd_heard": attempt["heard"][i]}
+        {"detail": d, "they_heard": attempt["heard"][i]}
         for i, row in enumerate(attempt["rows"]) for d, ok in zip(details, row) if not ok
     ]
-    out = ask(client, "TASK: REWRITE. This announcement was played in a noisy place and some "
-              "details were lost. Reword it so they survive. Use short sentences. Say each lost "
-              "detail twice, the second time in a different way (for example a number, then digit "
-              "by digit). Swap words that were misheard for clearer ones. Keep every fact exactly "
-              f"the same and add none. At most 300 characters. Write in {style}. "
-              'Format: {"announcement": "..."}',
-              {"announcement": text, "details": details, "lost": lost})
-    return str(out.get("announcement", "")).strip()
+    out = ask(client, "TASK: REWRITE. A family member with hearing loss will hear this message on a "
+              "phone, and some details were lost. Reword it warmly so they survive. Say the topic "
+              "first. Use short sentences. Say each lost detail twice, the second time in a "
+              "different way (for example a time, then the part of the day in words). Soft sounds "
+              "like s, f, sh and th fade first, so choose other everyday words where you can. Keep "
+              "every fact exactly the same and add none. At most 300 characters. "
+              f'Write in {style}. Format: {{"message": "..."}}',
+              {"message": text, "details": details, "lost": lost})
+    return str(out.get("message", "")).strip()
 
 
-def speak(client, text, code):
+def speak(client, text, code, pace):
     r = client.text_to_speech.convert(
-        text=text, language_code=code, model=TTS_MODEL, speaker=VOICE,
+        text=text, language_code=code, model=TTS_MODEL, speaker=VOICE, pace=pace,
         speech_sample_rate=sound.RATE, output_audio_codec="wav",
     )
     wav = base64.b64decode("".join(r.audios))
     if sound.seconds(wav) > MAX_SECONDS:
-        raise ValueError("That announcement is too long. Keep it under 30 seconds of speech.")
+        raise ValueError("That message is too long. Keep it under 30 seconds of speech.")
     return wav
 
 
 def listen(client, wav, code, mode):
     r = client.speech_to_text.transcribe(
-        file=("crowd.wav", wav, "audio/wav"), model=STT_MODEL, mode=mode, language_code=code,
+        file=("call.wav", wav, "audio/wav"), model=STT_MODEL, mode=mode, language_code=code,
     )
     return r.transcript.strip()
 
 
-def try_out(client, text, details, language, place):
-    """One full test of a wording at all three noise levels."""
+def try_out(client, text, details, language, pace):
+    """One full test of a wording at every level of hearing loss."""
     code, mode, _ = LANGUAGES[language]
-    clean = speak(client, text, code)
-    noisy = [sound.in_the_crowd(clean, snr) for snr in PLACES[place]]
-    heard = [listen(client, wav, code, mode) for wav in noisy]
+    clean = speak(client, text, code, pace)
+    muffled = [sound.through_their_ears(clean, level) for level in LEVELS]
+    heard = [listen(client, wav, code, mode) for wav in muffled]
     rows = grade(client, details, heard)
-    return {"text": text, "clean": clean, "noisy": noisy, "heard": heard, "rows": rows,
+    return {"text": text, "clean": clean, "muffled": muffled, "heard": heard, "rows": rows,
             "score": sum(map(sum, rows)), "total": len(rows) * len(details)}
 
 
-def run(client, text, language, place, progress=lambda message: None):
+def run(client, text, language, progress=lambda message: None):
     """Test the original, then keep rewording while it helps."""
-    progress("Finding the details people must catch")
+    progress("Finding the details they must catch")
     details = find_details(client, text)
-    progress("Playing it to a noisy crowd")
-    original = try_out(client, text, details, language, place)
+    progress("Listening the way they would")
+    original = try_out(client, text, details, language, NORMAL_PACE)
     best, tried = original, 0
     while best["score"] < best["total"] and tried < MAX_REWRITES:
         tried += 1
-        progress(f"Rewording it, attempt {tried}")
+        progress(f"Finding clearer words, attempt {tried}")
         new_text = rewrite(client, text, details, best, LANGUAGES[language][2])
         # Reject any rewrite that dropped or changed a fact.
         if not new_text or not all(grade(client, details, [new_text])[0]):
             continue
-        attempt = try_out(client, new_text, details, language, place)
+        attempt = try_out(client, new_text, details, language, SLOW_PACE)
         if attempt["score"] > best["score"]:
             best = attempt
     return {"details": details, "original": original, "best": best, "tried": tried}

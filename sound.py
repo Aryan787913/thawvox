@@ -1,10 +1,19 @@
-"""Turns a clean voice clip into what a crowd would hear from a loudspeaker."""
+"""Turns a clean voice clip into roughly what someone with hearing loss gets on a phone."""
 import io
 import wave
 
 import numpy as np
 
 RATE = 16000
+FREQS = (250, 500, 1000, 2000, 3000, 4000)
+# How much quieter each pitch becomes, in dB. High pitches fade first with age.
+# These are illustrative curves, not anyone's hearing test.
+LOSS = {
+    "Mild": (15, 15, 20, 30, 40, 45),
+    "Moderate": (25, 30, 35, 50, 60, 65),
+    "Severe": (40, 45, 55, 70, 80, 85),
+}
+FLOOR_DB = -45  # anything quieter than this, compared with the voice, is lost
 
 
 def read_wav(data):
@@ -29,47 +38,26 @@ def write_wav(x, rate):
     return out.getvalue()
 
 
-def power(x):
-    return float(np.mean(x**2)) + 1e-12
+def rms(x):
+    return float(np.sqrt(np.mean(x**2))) + 1e-9
 
 
-def loudspeaker(x, rate):
-    """Cheap horn speaker (300-3400 Hz) in an echoing space."""
-    spectrum = np.fft.rfft(x)
-    f = np.fft.rfftfreq(len(x), 1 / rate)
-    spectrum[(f < 300) | (f > 3400)] = 0
-    y = np.fft.irfft(spectrum, len(x))
-    out = y.copy()
-    for delay, gain in ((0.05, 0.35), (0.11, 0.22), (0.19, 0.12)):
-        d = int(delay * rate)
-        if d < len(y):
-            out[d:] += gain * y[:-d]
-    return out
+def through_their_ears(data, level):
+    """Phone line, then hearing loss, then a floor that hides the faintest sounds.
 
-
-def crowd(x, rate, seed=7):
-    """Babble made from many reversed, shifted copies of the voice itself.
-
-    It has the same tone as speech but contains no real words, and the same
-    seed always gives the same crowd pattern.
+    The result is turned back up to a normal volume, because the point is what
+    stays unclear even when it is loud enough.
     """
-    rng = np.random.default_rng(seed)
-    babble = np.zeros(len(x))
-    for _ in range(14):
-        babble += rng.uniform(0.5, 1) * np.roll(x[::-1], rng.integers(len(x)))
-    rumble = np.cumsum(rng.standard_normal(len(x)))
-    rumble -= np.convolve(rumble, np.ones(801) / 801, mode="same")
-    return babble / np.sqrt(power(babble)) + 0.25 * rumble / np.sqrt(power(rumble))
-
-
-def in_the_crowd(data, snr_db):
-    """Play a clean WAV through the speaker with a crowd `-snr_db` dB louder."""
     x, rate = read_wav(data)
-    voice = loudspeaker(x, rate)
-    noise = crowd(x, rate)
-    noise *= np.sqrt(power(voice) / power(noise) / 10 ** (snr_db / 10))
-    mix = voice + noise
-    return write_wav(0.9 * mix / np.max(np.abs(mix)), rate)
+    f = np.fft.rfftfreq(len(x), 1 / rate)
+    spectrum = np.fft.rfft(x)
+    spectrum[(f < 300) | (f > 3400)] = 0
+    phone_level = rms(np.fft.irfft(spectrum, len(x)))
+    spectrum *= 10 ** (-np.interp(f, FREQS, LOSS[level]) / 20)
+    y = np.fft.irfft(spectrum, len(x))
+    floor = np.random.default_rng(7).standard_normal(len(x))
+    y = y + floor * phone_level * 10 ** (FLOOR_DB / 20)
+    return write_wav(0.9 * y / (np.max(np.abs(y)) + 1e-9), rate)
 
 
 def seconds(data):

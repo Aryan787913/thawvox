@@ -1,6 +1,9 @@
 [theme]
-base = "dark"
-primaryColor = "#FFB000"
-backgroundColor = "#14120E"
-secondaryBackgroundColor = "#242018"
-textColor = "#F6EFE0"
+base = "light"
+primaryColor = "#1F5C57"
+backgroundColor = "#FBFAF7"
+secondaryBackgroundColor = "#E9EFEC"
+textColor = "#1D2927"
+
+[server]
+showEmailPrompt = false
